@@ -34,8 +34,8 @@ async def predict_endpoint(
         if image:
             suffix, contents = await validate_uploaded_image(image)
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                tmp.write(contents)
                 temp_image_path = tmp.name
+                tmp.write(contents)
 
         try:
             result = prediction_service.run_prediction(

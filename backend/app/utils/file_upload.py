@@ -1,5 +1,6 @@
 import io
 import uuid
+import warnings
 from pathlib import Path
 from fastapi import UploadFile, HTTPException, status
 from PIL import Image, UnidentifiedImageError
@@ -7,6 +8,7 @@ from app.core.config import settings
 
 
 HTTP_413 = getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413)
+MAX_IMAGE_PIXELS = 25_000_000
 
 _IMAGE_EXTENSION_SPECS: dict[str, tuple[str, set[str]]] = {
     ".jpg": ("JPEG", {"image/jpeg", "image/jpg"}),
@@ -53,7 +55,12 @@ async def validate_uploaded_image(file: UploadFile) -> tuple[str, bytes]:
             )
 
     max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
-    contents = await file.read(max_bytes + 1)
+    await file.seek(0)
+    try:
+        contents = await file.read(max_bytes + 1)
+    finally:
+        await file.seek(0)
+
     if len(contents) > max_bytes:
         raise HTTPException(
             status_code=HTTP_413,
@@ -65,26 +72,47 @@ async def validate_uploaded_image(file: UploadFile) -> tuple[str, bytes]:
             detail="Uploaded image file is empty",
         )
 
+    expected_format = _IMAGE_EXTENSION_SPECS.get(ext, (None, set()))[0]
     try:
-        with Image.open(io.BytesIO(contents)) as img:
-            img.verify()
-        with Image.open(io.BytesIO(contents)) as img:
-            detected_format = (img.format or "").upper()
-            img.load()
-    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError, SyntaxError) as exc:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(contents)) as img:
+                detected_format = (img.format or "").upper()
+                if img.width <= 0 or img.height <= 0 or img.width * img.height > MAX_IMAGE_PIXELS:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Image dimensions exceed maximum allowed limit of {MAX_IMAGE_PIXELS} pixels",
+                    )
+                if detected_format not in {"JPEG", "PNG", "WEBP"} or (
+                    expected_format and detected_format != expected_format
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Uploaded image content does not match expected format for '{ext}'",
+                    )
+                img.verify()
+            with Image.open(io.BytesIO(contents)) as img:
+                if img.width <= 0 or img.height <= 0 or img.width * img.height > MAX_IMAGE_PIXELS:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Image dimensions exceed maximum allowed limit of {MAX_IMAGE_PIXELS} pixels",
+                    )
+                img.load()
+    except HTTPException:
+        raise
+    except (
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+        OSError,
+        ValueError,
+        SyntaxError,
+    ) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded file is not a valid or readable image",
         ) from exc
 
-    expected_format = _IMAGE_EXTENSION_SPECS.get(ext, (None, set()))[0]
-    if detected_format not in {"JPEG", "PNG", "WEBP"} or (expected_format and detected_format != expected_format):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Uploaded image content does not match expected format for '{ext}'",
-        )
-
-    await file.seek(0)
     return ext, contents
 
 
